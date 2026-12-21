@@ -24,11 +24,15 @@ public class SuboptimalDominatingList implements DominatingList {
     public int suboptimalSeconds;
 
     private List<McRaptorSuboptimalPathProfileRouter.McRaptorState> states = new ArrayList<>(128);
+    private LegMode singleAccessMode = null;
+    private boolean mixedAccessModes = false;
 
     @Override
     public void reset() {
         states.clear();  // Clears but keeps 128 capacity
         bestTime = Integer.MAX_VALUE;  // Reset to initial value
+        singleAccessMode = null;
+        mixedAccessModes = false;
         // suboptimalSeconds stays the same (it's configuration)
     }
 
@@ -81,6 +85,17 @@ public class SuboptimalDominatingList implements DominatingList {
         final int newRound = newState.round;
         final LegMode newAccessMode = newState.accessMode;
 
+        // Exact O(1) fast-reject: use tight 1x threshold when every live state shares
+        // newAccessMode, otherwise fall back to the loosest 5x cross-mode threshold.
+        if (bestTime != Integer.MAX_VALUE && suboptimalSeconds >= 0) {
+            long maxSlack = (!mixedAccessModes && newAccessMode == singleAccessMode)
+                    ? (long) suboptimalSeconds
+                    : (long) suboptimalSeconds * 5L;
+            if ((long) newTime > (long) bestTime + maxSlack) {
+                return false;
+            }
+        }
+
         int i = states.size() - 1;
         while (i >= 0) {
             McRaptorSuboptimalPathProfileRouter.McRaptorState oldState = states.get(i);
@@ -129,8 +144,15 @@ public class SuboptimalDominatingList implements DominatingList {
             }
         }
 
-        // Update the best time at this location to reflect the new state.
+        // Update the best time and access-mode tracking at this location.
         if (newTime < bestTime) bestTime = newTime;
+        if (!mixedAccessModes) {
+            if (singleAccessMode == null) {
+                singleAccessMode = newAccessMode;
+            } else if (singleAccessMode != newAccessMode) {
+                mixedAccessModes = true;
+            }
+        }
 
         // The new state is non-dominated. Keep it.
         states.add(newState);

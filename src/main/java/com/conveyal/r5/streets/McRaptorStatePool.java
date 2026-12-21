@@ -23,6 +23,9 @@ public class McRaptorStatePool {
     private List<McRaptorSuboptimalPathProfileRouter.McRaptorStateBag> stateBagPool = new ArrayList<>(5000);
     private int nextStateBag = 0;
     private int maxStateBagsInUse = 0;
+    private IntFunction<DominatingList> lastListSupplier = null;
+    private int lastDepartureTime = Integer.MIN_VALUE;
+    private DominatingList lastExample = null;
 
     public McRaptorStatePool(int poolSize) {
         this.pool = new McRaptorSuboptimalPathProfileRouter.McRaptorState[poolSize];
@@ -67,10 +70,21 @@ public class McRaptorStatePool {
             // Check if the existing lists in the bag are compatible with the new supplier.
             // If the search type changed (e.g. from suboptimal to fare-based), we must re-create the bag
             // to ensure the correct dominance rules are applied.
-            DominatingList newExample = listSupplier.apply(departureTime);
-            if (bag.isCompatible(newExample)) {
+            // Reuse a single example DominatingList per (listSupplier, departureTime) to avoid
+            // allocating a throwaway list for every pooled bag reuse. Callers must keep
+            // listSupplier configuration immutable between reset()/resetStateBags() calls.
+            DominatingList example;
+            if (lastExample != null && lastListSupplier == listSupplier && lastDepartureTime == departureTime) {
+                example = lastExample;
+            } else {
+                example = listSupplier.apply(departureTime);
+                lastListSupplier = listSupplier;
+                lastDepartureTime = departureTime;
+                lastExample = example;
+            }
+            if (bag.isCompatible(example)) {
                 bag.reset(departureTime);  // Reset and reconfigure
-                bag.updateFrom(newExample);
+                bag.updateFrom(example);
             } else {
                 // Incompatible search type, create a new bag and replace in pool.
                 // This shouldn't happen often if the caller partitions pools by search type.
@@ -99,6 +113,7 @@ public class McRaptorStatePool {
         nextAvailable = pool.length;
         // Reset StateBag pool
         nextStateBag = 0;
+        clearExampleCache();
         // Reset per-route counter
         exhaustionsSinceReset = 0;
         currentlyInUse = 0;
@@ -107,6 +122,13 @@ public class McRaptorStatePool {
     /** Rewind state-bag borrow cursor without touching the state pool itself. */
     public void resetStateBags() {
         nextStateBag = 0;
+        clearExampleCache();
+    }
+
+    private void clearExampleCache() {
+        lastListSupplier = null;
+        lastDepartureTime = Integer.MIN_VALUE;
+        lastExample = null;
     }
 
     // Getters for stats

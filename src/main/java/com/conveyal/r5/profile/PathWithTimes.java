@@ -4,12 +4,12 @@ import com.conveyal.r5.api.util.LegMode;
 import com.conveyal.r5.api.util.Stats;
 import com.conveyal.r5.transit.TransportNetwork;
 import com.conveyal.r5.transit.TripPattern;
+import com.conveyal.r5.transit.TripSchedule;
 import gnu.trove.list.TIntList;
 import gnu.trove.map.TIntIntMap;
 
 import java.util.*;
 import java.util.stream.IntStream;
-import java.util.stream.Stream;
 
 /**
  * A path that also includes itineraries and bounds for all possible trips on the paths (even those which may not be optimal)
@@ -57,89 +57,125 @@ public class PathWithTimes extends Path {
 
         // we now know what patterns are being used, interleave to find times
         // NB no need to reverse-optimize these itineraries; we'll just filter them below.
-        TripPattern[] patterns = IntStream.of(this.patterns).mapToObj(p -> network.transitLayer.tripPatterns.get(p)).toArray(s -> new TripPattern[s]);
-        // find all possible times to board and alight each pattern
-        // for each trip pattern, for each trip on that pattern, array of [depart origin, arrive destination]
-        int[][][] times = new int[patterns.length][][];
-        for (int patIdx = 0; patIdx < patterns.length; patIdx++) {
-            final int pidx = patIdx;
+        int nLegs = this.patterns.length;
+        int[] fromStopsInPattern = new int[nLegs];
+        int[] toStopsInPattern = new int[nLegs];
+        @SuppressWarnings("unchecked")
+        List<TripSchedule>[] tripsByLeg = new List[nLegs];
+
+        for (int patIdx = 0; patIdx < nLegs; patIdx++) {
+            TripPattern pattern = network.transitLayer.tripPatterns.get(this.patterns[patIdx]);
 
             int fromStopInPattern = 0;
-            while (patterns[patIdx].stops[fromStopInPattern] != this.boardStops[pidx]) fromStopInPattern++;
+            while (pattern.stops[fromStopInPattern] != this.boardStops[patIdx]) fromStopInPattern++;
             int toStopInPattern = fromStopInPattern;
-            while (patterns[patIdx].stops[toStopInPattern] != this.alightStops[pidx]) {
+            while (pattern.stops[toStopInPattern] != this.alightStops[patIdx]) {
                 // if we visit the board stop multiple times, board at the one closest to the alight stop
                 // TODO better handle duplicated stops/loop routes
-                if (patterns[patIdx].stops[toStopInPattern] == this.boardStops[pidx]) fromStopInPattern = toStopInPattern;
+                if (pattern.stops[toStopInPattern] == this.boardStops[patIdx]) fromStopInPattern = toStopInPattern;
                 toStopInPattern++;
             }
 
-            final int finalFromStopInPattern = fromStopInPattern;
-            final int finalToStopInPattern = toStopInPattern;
+            fromStopsInPattern[patIdx] = fromStopInPattern;
+            toStopsInPattern[patIdx] = toStopInPattern;
 
-            times[patIdx] = patterns[patIdx].tripSchedules.stream()
-                    .map(ts -> new int[] { ts.departures[finalFromStopInPattern], ts.arrivals[finalToStopInPattern] })
-                    .toArray(s -> new int[s][]);
+            List<TripSchedule> schedList = pattern.tripSchedules;
+            boolean sorted = true;
+            int prevDep = Integer.MIN_VALUE;
+            for (int i = 0; i < schedList.size(); i++) {
+                int dep = schedList.get(i).departures[fromStopInPattern];
+                if (dep < prevDep) {
+                    sorted = false;
+                    break;
+                }
+                prevDep = dep;
+            }
+            if (sorted) {
+                tripsByLeg[patIdx] = schedList;
+            } else {
+                TripSchedule[] sortedCopy = schedList.toArray(new TripSchedule[0]);
+                final int boardPos = fromStopInPattern;
+                Arrays.sort(sortedCopy, Comparator.comparingInt(ts -> ts.departures[boardPos]));
+                tripsByLeg[patIdx] = Arrays.asList(sortedCopy);
+            }
         }
-
-        // sort by departure time of each trip, within each pattern
-        Stream.of(times).forEach(t -> Arrays.sort(t, (t1, t2) -> t1[0] - t2[0]));
 
         // loop over departures within the time window
         // firstTrip is the trip on the first pattern
+        List<TripSchedule> firstLegTrips = tripsByLeg[0];
+        int firstLegBoardPos = fromStopsInPattern[0];
+        int earliestFirstDeparture = req.fromTime + accessTime + FastRaptorWorker.BOARD_SLACK_SECONDS;
         int firstTrip = 0;
-        while (firstTrip < times[0].length &&
-                times[0][firstTrip][0] < req.fromTime + accessTime + FastRaptorWorker.BOARD_SLACK_SECONDS) {
+        while (firstTrip < firstLegTrips.size() &&
+                firstLegTrips.get(firstTrip).departures[firstLegBoardPos] < earliestFirstDeparture) {
             firstTrip++;
         }
-        if (firstTrip >= times[0].length) {
+        if (firstTrip >= firstLegTrips.size()) {
             throw new IllegalArgumentException("No feasible first-leg trips remain after access time and board slack");
         }
 
+        // Cache per-leg transfer times lazily on first reach to avoid repeated map lookups
+        // while preserving exact exception timing if no feasible itinerary exists.
+        int[] cachedTransferTimes = new int[Math.max(0, this.length - 1)];
+        Arrays.fill(cachedTransferTimes, -1);
+
+        // Monotonic trip pointers per leg to avoid O(T^2) rescans from index 0.
+        int[] tripPointers = new int[nLegs];
+        int[] prevRequiredTime = new int[nLegs];
+        Arrays.fill(prevRequiredTime, Integer.MIN_VALUE);
+        tripPointers[0] = firstTrip;
+
         // now interleave times
         double walkSpeedMillimetersPerSecond = req.walkSpeed * 1000;
-        TIMES: while (firstTrip < times[0].length) {
-            Itinerary itin = new Itinerary(this.patterns.length);
+        TIMES: while (firstTrip < firstLegTrips.size()) {
+            Itinerary itin = new Itinerary(nLegs);
 
-            int time = times[0][firstTrip][0];
+            int time = firstLegTrips.get(firstTrip).departures[firstLegBoardPos];
 
-            // linear scan over timetable to do interleaving
-            for (int patIdx = 0; patIdx < this.patterns.length; patIdx++) {
-                int trip = 0;
-                while (times[patIdx][trip][0] < time) {
+            // scan over timetable using monotonic pointers to do interleaving
+            for (int patIdx = 0; patIdx < nLegs; patIdx++) {
+                List<TripSchedule> legTrips = tripsByLeg[patIdx];
+                int boardPos = fromStopsInPattern[patIdx];
+                int trip = (time >= prevRequiredTime[patIdx]) ? tripPointers[patIdx] : 0;
+                prevRequiredTime[patIdx] = time;
+
+                while (legTrips.get(trip).departures[boardPos] < time) {
                     trip++;
-                    if (trip >= times[patIdx].length) break TIMES; // we've found the end of the times at which this path is possible
+                    if (trip >= legTrips.size()) break TIMES; // we've found the end of the times at which this path is possible
                 }
+                tripPointers[patIdx] = trip;
 
-                itin.boardTimes[patIdx] = times[patIdx][trip][0];
-                itin.alightTimes[patIdx] = times[patIdx][trip][1];
+                TripSchedule matched = legTrips.get(trip);
+                int boardTime = matched.departures[boardPos];
+                int alightTime = matched.arrivals[toStopsInPattern[patIdx]];
+                itin.boardTimes[patIdx] = boardTime;
+                itin.alightTimes[patIdx] = alightTime;
 
                 if (patIdx < this.length - 1) {
-                    // find the transfer time
-                    TIntList transfers = network.transitLayer.transfersForStop.get(this.alightStops[patIdx]);
-
-                    int transferTime;
-
-                    if (this.alightStops[patIdx] != this.boardStops[patIdx + 1]) {
-                        transferTime = -1;
-
-                        for (int i = 0; i < transfers.size(); i += 2) {
-                            if (transfers.get(i) == this.boardStops[patIdx + 1]) {
-                                int transferDistanceMillimeters = transfers.get(i + 1);
-                                transferTime = (int)(transferDistanceMillimeters / walkSpeedMillimetersPerSecond);
-                                break;
+                    int transferTime = cachedTransferTimes[patIdx];
+                    if (transferTime == -1) {
+                        if (this.alightStops[patIdx] != this.boardStops[patIdx + 1]) {
+                            TIntList transfers = network.transitLayer.transfersForStop.get(this.alightStops[patIdx]);
+                            int nextBoardStop = this.boardStops[patIdx + 1];
+                            for (int i = 0; i < transfers.size(); i += 2) {
+                                if (transfers.get(i) == nextBoardStop) {
+                                    int transferDistanceMillimeters = transfers.get(i + 1);
+                                    transferTime = (int)(transferDistanceMillimeters / walkSpeedMillimetersPerSecond);
+                                    break;
+                                }
                             }
+                            if (transferTime == -1) {
+                                throw new IllegalStateException("Did not find transfer in transit network, indicates an internal error");
+                            }
+                        } else {
+                            transferTime = 0; // no transfer time, we are at the same stop (board slack applied below)
                         }
-
-                        if (transferTime == -1) {
-                            throw new IllegalStateException("Did not find transfer in transit network, indicates an internal error");
-                        }
+                        cachedTransferTimes[patIdx] = transferTime;
                     }
-                    else transferTime = 0; // no transfer time, we are at the same stop (board slack applied below)
 
                     // TODO should board slack be applied at the origin stop? Is this done in RaptorWorker?
                     // See also below in computeStatistics
-                    time = times[patIdx][trip][1] + transferTime + FastRaptorWorker.BOARD_SLACK_SECONDS;
+                    time = alightTime + transferTime + FastRaptorWorker.BOARD_SLACK_SECONDS;
                     itin.arriveAtBoardStopTimes[patIdx + 1] = time;
                 }
             }
@@ -148,7 +184,6 @@ public class PathWithTimes extends Path {
             firstTrip++;
         }
 
-        sortAndFilterItineraries();
         sortAndFilterItineraries();
 
         if (req.monteCarloDraws > 1) {

@@ -533,15 +533,20 @@ public class McRaptorSuboptimalPathProfileRouter {
         bestStates.forEachEntry((stop, bag) -> {
             // Snapshot states from previous round to avoid ConcurrentModificationException
             // and ensure boarding is based only on states already present at start of round.
-            List<McRaptorState> snapshot = new ArrayList<>();
+            List<McRaptorState> snapshot = null;
             for (McRaptorState s : bag.getBestStates()) {
-                if (s.round == round - 1) snapshot.add(s);
+                if (s.round == round - 1) {
+                    if (snapshot == null) snapshot = new ArrayList<>();
+                    snapshot.add(s);
+                }
             }
-            bestStatesBeforeRound.put(stop, snapshot);
+            if (snapshot != null) {
+                bestStatesBeforeRound.put(stop, snapshot);
 
-            // Track this stop for next round's cleanup
-            ensureStopCapacity(touchedStopsInRoundSize + 1);
-            touchedStopsInRound[touchedStopsInRoundSize++] = stop;
+                // Track this stop for next round's cleanup
+                ensureStopCapacity(touchedStopsInRoundSize + 1);
+                touchedStopsInRound[touchedStopsInRoundSize++] = stop;
+            }
 
             return true;
         });
@@ -618,7 +623,6 @@ public class McRaptorSuboptimalPathProfileRouter {
                         if (state.stop != stop) {
                             continue;
                         }
-                        if (state.round != round - 1) continue;
 
                         if (pattern.hasFrequencies && pattern.hasSchedules) {
                             throw new IllegalStateException("McRAPTOR router does not support frequencies and schedules in the same trip pattern!");
@@ -628,8 +632,19 @@ public class McRaptorSuboptimalPathProfileRouter {
 
                         if (pattern.hasSchedules) {
                             int earliestPossibleBoardTime = state.time + BOARD_SLACK;
-                            for (TripSchedule tripSchedule : tripSchedules) {
-                                currentTrip++;
+                            // Upper-bound binary search: find first trip with departure > earliestPossibleBoardTime.
+                            int lo = 0;
+                            int hi = tripSchedules.size();
+                            while (lo < hi) {
+                                int mid = (lo + hi) >>> 1;
+                                if (tripSchedules.get(mid).departures[stopPositionInPattern] <= earliestPossibleBoardTime) {
+                                    lo = mid + 1;
+                                } else {
+                                    hi = mid;
+                                }
+                            }
+                            for (currentTrip = lo; currentTrip < tripSchedules.size(); currentTrip++) {
+                                TripSchedule tripSchedule = tripSchedules.get(currentTrip);
                                 //Skips trips which don't run on wanted date
                                 if (!servicesActive.get(tripSchedule.serviceCode) ||
                                     //Skip trips that can't be used with wheelchairs when wheelchair trip is requested
@@ -637,35 +652,17 @@ public class McRaptorSuboptimalPathProfileRouter {
                                     continue;
                                 }
 
-                                int departure = tripSchedule.departures[stopPositionInPattern];
-                                if (departure > earliestPossibleBoardTime) {
-                                    // Add to the field
-                                    ensureCapacity(statesPerPatternSize + 1);
-                                    statesPerPattern.set(statesPerPatternSize, state);
-                                    tripIndicesArray[statesPerPatternSize] = currentTrip;
-                                    boardStopPositionsArray[statesPerPatternSize] = stopPositionInPattern;
-                                    statesPerPatternSize++;
+                                // Add to the field
+                                ensureCapacity(statesPerPatternSize + 1);
+                                statesPerPattern.set(statesPerPatternSize, state);
+                                tripIndicesArray[statesPerPatternSize] = currentTrip;
+                                boardStopPositionsArray[statesPerPatternSize] = stopPositionInPattern;
+                                statesPerPatternSize++;
 
-                                    // we found the best trip we can board at this stop based on travel time (we know this because trips
-                                    // are sorted by departure time from first stop), break loop regardless of whether
-                                    // we decided to board it or continue on a trip coming from a previous stop.
-
-                                    // NB there is an assumption here that a user will take the first vehicle that comes
-                                    // on the desired pattern. It is possible to imagine a situation in which this is not
-                                    // completely correct. If there are peak and off-peak fares, it may make sense to arrive
-                                    // at a transfer point and allow a on-peak vehicle to pass in order to get on the next vehicle
-                                    // which just so happens to arrive after peak. I do not doubt that someone, somewhere, does this.
-                                    // There are reasons to do this at a transfer point. Suppose that there are peak and off-peak
-                                    // fares for a rail system but not a connecting bus system (e.g., WMATA in DC). Suppose that the bus only
-                                    // comes every hour. If you take the 8:30 AM (hourly) bus, you arrive at the rail station at 8:50 - still in peak time.
-                                    // However, if you allow the 8:55 on-peak train to pass and take the off-peak 9:01, you stand to save some money.
-                                    // You can't leave your house later, because the feeder bus isn't coming again until 9:30.
-                                    // This isn't a problem for the almost certainly more common situation of people delaying
-                                    // their trips to save money, as that should be accounted for by the time window (and if you
-                                    // wanted to consider a trip that nominally departed at 8:30 but involved waiting to depart until 9:00
-                                    // to get the best fare, you could achieve that through post-processing.
-                                    break;
-                                }
+                                // we found the best trip we can board at this stop based on travel time (we know this because trips
+                                // are sorted by departure time from first stop), break loop regardless of whether
+                                // we decided to board it or continue on a trip coming from a previous stop.
+                                break;
                             }
                         } else if (pattern.hasFrequencies) {
                             int earliestPossibleBoardTime = state.time + BOARD_SLACK;
@@ -731,14 +728,12 @@ public class McRaptorSuboptimalPathProfileRouter {
             // okay to use bestStates directly here, it doesn't allow the router to ride two transit vehicles in one round.
             // because doTransfers only creates transfer states, it does not affect nonTransfer states.
             for (McRaptorState state : bestStates.get(stop).getNonTransferStates()) {
+                if (state.round != round) continue;
                 for (int transfer = 0; transfer < transfers.size(); transfer += 2) {
                     int toStop = transfers.get(transfer);
                     int distanceMillimeters = transfers.get(transfer + 1);
                     int walkTimeSeconds = (int)(distanceMillimeters / walkSpeedMillimetersPerSecond);
                     if (addState(toStop, -1, -1, state.time + walkTimeSeconds, -1, -1, -1, state)) {
-                        String to = network.transitLayer.stopNames.get(transfers.get(transfer));
-                        //LOG.info("Transfer from {} to {} is optimal", from, to);
-
                         stopsTouchedByTransfer.set(toStop);
                     }
                 }
