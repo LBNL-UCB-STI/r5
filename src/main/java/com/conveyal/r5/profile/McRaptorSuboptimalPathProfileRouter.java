@@ -645,8 +645,11 @@ public class McRaptorSuboptimalPathProfileRouter {
                             }
                             for (currentTrip = lo; currentTrip < tripSchedules.size(); currentTrip++) {
                                 TripSchedule tripSchedule = tripSchedules.get(currentTrip);
-                                //Skips trips which don't run on wanted date
-                                if (!servicesActive.get(tripSchedule.serviceCode) ||
+                                // Re-check departure time in case overtaking trips make tripSchedules
+                                // unsorted at stopPositionInPattern after skipping an inactive trip at lo.
+                                if (tripSchedule.departures[stopPositionInPattern] <= earliestPossibleBoardTime ||
+                                    //Skips trips which don't run on wanted date
+                                    !servicesActive.get(tripSchedule.serviceCode) ||
                                     //Skip trips that can't be used with wheelchairs when wheelchair trip is requested
                                     (request.wheelchair && !tripSchedule.getFlag(TripFlag.WHEELCHAIR))) {
                                     continue;
